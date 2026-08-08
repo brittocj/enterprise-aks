@@ -3,3 +3,5 @@ location        = "Central India"
 environment     = "dev"
 image_tag       = "v1"
 build_and_push_images = true
+
+app_hostname = "app.brittocj.com"

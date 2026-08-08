@@ -64,6 +64,75 @@ module "aks" {
 }
 
 # AKS nodes use the kubelet managed identity to pull from ACR.
+
+# A Standard static public IP is created in the AKS node resource group so the
+# managed Application Routing NGINX load balancer can reuse the same address.
+resource "azurerm_public_ip" "ingress" {
+  name                = "pip-aks-enterprise-ingress"
+  location            = var.location
+  resource_group_name = module.aks.node_resource_group_name
+
+  allocation_method = "Static"
+  sku               = "Standard"
+  ip_version        = "IPv4"
+
+  tags = local.tags
+
+  depends_on = [module.aks]
+}
+
+# The AKS Application Routing add-on's default controller must be set to
+# AnnotationControlled before its NginxIngressController resource can receive
+# the static-IP service annotations.
+resource "local_file" "nginx_controller_manifest" {
+  filename = "${path.root}/.terraform/generated/nginx-controller.yaml"
+
+  content = templatefile("${path.root}/../../../kubernetes/nginx-controller.yaml", {
+    public_ip_name     = azurerm_public_ip.ingress.name
+    node_resource_group = module.aks.node_resource_group_name
+  })
+}
+
+resource "terraform_data" "cert_manager" {
+  triggers_replace = [
+    "cert-manager-v1.21.0",
+    module.aks.id
+  ]
+
+  provisioner "local-exec" {
+    working_dir = path.root
+    interpreter = ["PowerShell", "-Command"]
+
+    command = <<-EOT
+      $ErrorActionPreference = "Stop"
+      $subscription = '${var.subscription_id}'
+      $resourceGroup = '${module.resource_group.name}'
+      $cluster = '${module.aks.name}'
+
+      az aks get-credentials --subscription $subscription --resource-group $resourceGroup --name $cluster --overwrite-existing
+      if ($LASTEXITCODE -ne 0) { throw "Unable to get AKS credentials for cert-manager installation" }
+
+      Write-Host "Installing cert-manager v1.21.0"
+      kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/v1.21.0/cert-manager.yaml"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to install cert-manager" }
+
+      kubectl rollout status deployment/cert-manager -n cert-manager --timeout=5m
+      if ($LASTEXITCODE -ne 0) { throw "cert-manager controller did not become ready" }
+
+      kubectl rollout status deployment/cert-manager-webhook -n cert-manager --timeout=5m
+      if ($LASTEXITCODE -ne 0) { throw "cert-manager webhook did not become ready" }
+    EOT
+  }
+
+  depends_on = [module.aks]
+}
+
+resource "local_file" "tls_issuer_manifest" {
+  filename = "${path.root}/.terraform/generated/letsencrypt-clusterissuer.yaml"
+
+  content = file("${path.root}/../../../kubernetes/letsencrypt-clusterissuer.yaml")
+}
+
 resource "azurerm_role_assignment" "aks_acr_pull" {
   scope                            = module.acr.id
   role_definition_name             = "AcrPull"
@@ -272,19 +341,21 @@ resource "local_file" "frontend_manifest" {
   })
 }
 
+resource "local_file" "app_ingress_manifest" {
+  filename = "${path.root}/.terraform/generated/app-ingress.yaml"
+
+  content = templatefile("${path.root}/../../../kubernetes/app-ingress.yaml", {
+    ingress_class = "webapprouting.kubernetes.azure.com"
+    hostname      = var.app_hostname
+  })
+}
+
 resource "local_file" "frontend_ingress_manifest" {
   filename = "${path.root}/.terraform/generated/frontend-ingress.yaml"
 
   content = templatefile("${path.root}/../../../kubernetes/frontend-ingress.yaml", {
     ingress_class = "webapprouting.kubernetes.azure.com"
-  })
-}
-
-resource "local_file" "ingress_manifest" {
-  filename = "${path.root}/.terraform/generated/ingress.yaml"
-
-  content = templatefile("${path.root}/../../../kubernetes/ingress.yaml", {
-    ingress_class = "webapprouting.kubernetes.azure.com"
+    hostname      = var.app_hostname
   })
 }
 
@@ -297,8 +368,11 @@ resource "terraform_data" "kubernetes_workloads" {
     local_file.home_manifest.content_sha256,
     local_file.user_manifest.content_sha256,
     local_file.frontend_manifest.content_sha256,
-    local_file.ingress_manifest.content_sha256,
-    local_file.frontend_ingress_manifest.content_sha256
+    local_file.app_ingress_manifest.content_sha256,
+    local_file.frontend_ingress_manifest.content_sha256,
+    local_file.tls_issuer_manifest.content_sha256,
+    local_file.nginx_controller_manifest.content_sha256,
+    azurerm_public_ip.ingress.ip_address
   ]
 
   provisioner "local-exec" {
@@ -327,11 +401,20 @@ resource "terraform_data" "kubernetes_workloads" {
       kubectl apply -f '${local_file.frontend_manifest.filename}'
       if ($LASTEXITCODE -ne 0) { throw "Failed to apply frontend manifest" }
 
-      kubectl apply -f '${local_file.ingress_manifest.filename}'
+      kubectl apply -f '${local_file.nginx_controller_manifest.filename}'
+      if ($LASTEXITCODE -ne 0) { throw "Failed to configure the static-IP NGINX controller" }
+
+      kubectl rollout status deployment/nginx -n app-routing-system --timeout=5m
+      if ($LASTEXITCODE -ne 0) { throw "Managed NGINX controller did not become ready" }
+
+      kubectl apply -f '${local_file.tls_issuer_manifest.filename}'
+      if ($LASTEXITCODE -ne 0) { throw "Failed to apply Let's Encrypt ClusterIssuer" }
+
+      kubectl apply -f '${local_file.app_ingress_manifest.filename}'
       if ($LASTEXITCODE -ne 0) { throw "Failed to apply API ingress manifest" }
 
       kubectl apply -f '${local_file.frontend_ingress_manifest.filename}'
-      if ($LASTEXITCODE -ne 0) { throw "Failed to apply frontend ingress manifest" }
+      if ($LASTEXITCODE -ne 0) { throw "Failed to apply frontend HTTPS ingress manifest" }
 
       kubectl rollout status deployment/home-service -n production --timeout=10m
       if ($LASTEXITCODE -ne 0) { throw "home-service rollout failed" }
@@ -354,11 +437,15 @@ resource "terraform_data" "kubernetes_workloads" {
     terraform_data.home_image,
     terraform_data.user_image,
     terraform_data.frontend_image,
+    terraform_data.cert_manager,
     local_file.namespace_manifest,
     local_file.home_manifest,
     local_file.user_manifest,
     local_file.frontend_manifest,
-    local_file.ingress_manifest,
-    local_file.frontend_ingress_manifest
+    local_file.app_ingress_manifest,
+    local_file.frontend_ingress_manifest,
+    local_file.tls_issuer_manifest,
+    local_file.nginx_controller_manifest,
+    azurerm_public_ip.ingress
   ]
 }

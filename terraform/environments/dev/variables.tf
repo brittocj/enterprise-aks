@@ -23,3 +23,10 @@ variable "build_and_push_images" {
   default     = true
   description = "Build the sample services with the local Docker daemon and push them to ACR during terraform apply. Requires Docker Desktop, Azure CLI authentication, and AcrPush RBAC permission."
 }
+
+
+variable "app_hostname" {
+  type        = string
+  default     = "app.brittocj.com"
+  description = "Public DNS hostname used for the React frontend and API ingress."
+}

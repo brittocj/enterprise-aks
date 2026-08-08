@@ -1,12 +1,15 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: frontend-ingress
+  name: enterprise-frontend
   namespace: production
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
 spec:
   ingressClassName: ${ingress_class}
   rules:
-    - http:
+    - host: ${hostname}
+      http:
         paths:
           - path: /
             pathType: Prefix
@@ -15,3 +18,7 @@ spec:
                 name: frontend
                 port:
                   number: 80
+  tls:
+    - hosts:
+        - ${hostname}
+      secretName: app-brittocj-com-tls

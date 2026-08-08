@@ -1,46 +1,114 @@
 # Enterprise AKS Platform
 
-A Terraform-driven Azure AKS example that provisions the Azure infrastructure **and** deploys the sample workloads in the same `terraform apply`.
+Terraform-driven Azure AKS platform that provisions the infrastructure, builds the sample applications locally, pushes them to Azure Container Registry (ACR), configures AKS Application Routing, and deploys a Vite/React dashboard plus two Flask APIs.
 
-## What was fixed
+The public application is designed for:
 
-The original project stopped after infrastructure provisioning and required several manual steps. This version adds the missing deployment chain:
+```text
+https://app.brittocj.com
+```
+
+Cloudflare owns DNS for the hostname. Azure provides the static public IP and AKS Application Routing provides the managed NGINX ingress.
+
+## Architecture
+
+```text
+                         Cloudflare DNS / HTTPS
+                                  |
+                                  v
+                     Static Azure Public IP
+                                  |
+                                  v
+                     Azure Standard Load Balancer
+                                  |
+                                  v
+                  AKS Application Routing NGINX
+                                  |
+             +--------------------+--------------------+
+             |                    |                    |
+             | /                  | /home              | /user
+             v                    v                    v
+       frontend:80         home-service:80       user-service:80
+             |                    |                    |
+        NGINX :8080          Flask :5000          Flask :5000
+             |
+       Vite/React SPA
+```
+
+The application uses two Kubernetes Ingress resources intentionally:
+
+- `enterprise-frontend` handles `/` and has **no rewrite annotation**. This is important for Vite static assets such as `/assets/index-<hash>.js` and `/assets/index-<hash>.css`.
+- `enterprise-api` handles `/home` and `/user` and owns the regex rewrite used by the APIs.
+
+Keeping the frontend and API rewrite rules separate prevents an API `rewrite-target` from rewriting a Vite asset request to `/index.html`. That failure causes browsers to report errors such as:
+
+```text
+Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of "text/html"
+```
+
+The frontend NGINX configuration also uses:
+
+- `Cache-Control: no-store` for `index.html` and SPA routes so deployments do not pin an old asset manifest.
+- Long-lived immutable caching for `/assets/*`, because Vite content-hashes those filenames.
+- `try_files ... /index.html` for client-side SPA routing.
+
+## What Terraform provisions
 
 1. Azure Resource Group
 2. VNet and AKS subnet
-3. AKS-managed node/NIC NSG (created by AKS; no customer NSG is attached to the AKS subnet)
-4. Log Analytics
-5. ACR with admin authentication disabled
-6. AKS with Azure CNI Overlay, Standard Load Balancer and Application Routing
-7. AKS kubelet → ACR `AcrPull`
-8. Terraform caller → ACR build permissions
-9. ACR Quick Builds for both sample services
-10. AKS Application Routing managed NGINX ingress
-11. Namespace, Deployments, Services and Ingress applied automatically
-12. Deployment readiness checks
-13. Container readiness/liveness probes and non-root containers
+3. AKS-managed node/NIC networking rules
+4. Log Analytics workspace
+5. Azure Container Registry with admin authentication disabled
+6. AKS cluster with Azure CNI Overlay, Standard Load Balancer and Application Routing
+7. AKS kubelet identity -> ACR `AcrPull`
+8. Terraform caller -> ACR `AcrPush` when local image builds are enabled
+9. Static Standard Public IP in the AKS node resource group
+10. AKS Application Routing managed NGINX static-IP configuration
+11. cert-manager
+12. Let's Encrypt HTTP-01 `ClusterIssuer`
+13. Separate frontend and API HTTPS Ingress resources
+14. Namespace, Deployments and Services for the sample workloads
+15. Deployment rollout/readiness checks
+16. Non-root containers and Kubernetes health probes
 
-The public ingress path is:
+The project deliberately does **not** use `az acr build`. Images are built with the local Docker daemon and pushed with `docker push`. This avoids Azure Container Registry Tasks restrictions such as `TasksOperationsNotAllowed`.
+
+## Applications
+
+The application layer is deployed as three containerized workloads into the `production` namespace: one React/Vite frontend and two Flask backend APIs. Terraform can build and push all three images from the local Docker daemon and then apply their Kubernetes manifests.
+
+### React/Vite frontend
+
+Location:
 
 ```text
-Internet
-   |
-   v
-Azure Standard Load Balancer
-   |
-   v
-AKS managed NGINX Application Routing
-   |
-   +-- /home --> home-service --> Flask :5000
-   |
-   +-- /user --> user-service --> Flask :5000
+applications/frontend/
 ```
 
-AKS creates and manages a node/NIC-level NSG in the managed resource group and adds the rules required for Kubernetes LoadBalancer services. A customer-managed NSG attached to the AKS subnet is deliberately not used in this baseline because AKS does not modify customer-managed subnet NSGs. A restrictive subnet NSG can therefore block the LoadBalancer-to-NodePort path even when the AKS-managed NSG is correct.
+The dashboard calls the APIs through the same public hostname:
 
-The project uses the AKS Application Routing add-on instead of installing the upstream `ingress-nginx` Helm chart. The upstream ingress-nginx project reached retirement in March 2026; Microsoft continues support for the AKS managed NGINX add-on through November 2026 while recommending migration toward Gateway API.
+```text
+GET /home
+GET /user
+```
 
----
+The frontend container builds the Vite application and serves the resulting static files with NGINX on port `8080`.
+
+### Home API
+
+```text
+GET /home
+```
+
+Returns the sample home-service response.
+
+### User API
+
+```text
+GET /user
+```
+
+Returns the sample user-service response.
 
 ## Prerequisites
 
@@ -49,33 +117,25 @@ Install and authenticate:
 - Azure CLI
 - Terraform >= 1.5
 - kubectl
+- Docker Desktop with Docker Engine running
 
-No local Docker daemon or Helm installation is required for the default deployment. Images are built remotely by ACR Quick Build using the local application source directory. Azure documents `az acr build` as a command that uploads a local build context, builds it in ACR, tags it and pushes it to the registry.
+Authenticate Azure CLI:
 
-Authenticate first:
-
-```bash
+```powershell
 az login
 az account set --subscription "<your-subscription-id>"
 ```
 
-The identity running Terraform must be able to create the Azure resources and assign RBAC roles. Azure's `Contributor` role alone does **not** allow Azure RBAC role assignments; Owner or an appropriate role-assignment administrator is required.
-
----
+The identity running Terraform must be allowed to create the resources and assign RBAC roles. `Contributor` by itself does not grant permission to create Azure RBAC role assignments; use an appropriate role-assignment administrator/Owner permission.
 
 ## Deploy
 
-```bash
+```powershell
 cd terraform/environments/dev
+Copy-Item terraform.tfvars.example terraform.tfvars
 ```
 
-Create your variables file:
-
-```bash
-cp terraform.tfvars.example terraform.tfvars
-```
-
-Set your subscription:
+Set at least:
 
 ```hcl
 subscription_id = "<your-subscription-id>"
@@ -84,89 +144,291 @@ environment     = "dev"
 
 image_tag = "v1"
 
-# true = Terraform builds and pushes the sample applications with ACR Quick Build.
+app_hostname = "app.brittocj.com"
+
 build_and_push_images = true
 ```
 
 Then:
 
-```bash
+```powershell
 terraform init
 terraform validate
 terraform plan
 terraform apply
 ```
 
-The apply performs the application deployment after AKS is ready.
+Terraform will:
 
-At the end, Terraform/kubectl prints the ingress address. You can also run:
+1. Create/update Azure infrastructure.
+2. Create the static ingress public IP.
+3. Configure the managed NGINX Application Routing controller to use that IP.
+4. Install cert-manager.
+5. Build and push the home, user and frontend images locally to ACR.
+6. Apply the Kubernetes workloads.
+7. Apply the separate API and frontend HTTPS Ingress resources.
+8. Wait for the application deployments to become ready.
 
-```bash
+
+## Frontend and backend deployment workflow
+
+There are two supported workflows. **For a first deployment, use the full Terraform workflow.** For an application-only change, keep the existing AKS infrastructure and rerun Terraform so the changed image is rebuilt and the corresponding Deployment is rolled out.
+
+### 1. First deployment: infrastructure + frontend + backend
+
+From the development environment directory:
+
+```powershell
+cd terraform/environments/dev
+Copy-Item terraform.tfvars.example terraform.tfvars
+# Edit terraform.tfvars and set subscription_id and app_hostname
+terraform init
+terraform validate
+terraform plan
+terraform apply
+```
+
+With `build_and_push_images = true`, the apply performs this sequence:
+
+```text
+Terraform
+  ├─ Azure infrastructure
+  ├─ ACR + RBAC
+  ├─ AKS + Application Routing
+  ├─ Static ingress public IP
+  ├─ cert-manager + Let's Encrypt issuer
+  ├─ Docker build + push: home-service
+  ├─ Docker build + push: user-service
+  ├─ Docker build + push: frontend
+  └─ kubectl apply + rollout checks
+```
+
+### 2. Backend-only update
+
+Change either backend application:
+
+```text
+applications/home-service/
+applications/user-service/
+```
+
+Then run:
+
+```powershell
+cd terraform/environments/dev
+terraform plan
+terraform apply
+```
+
+Terraform hashes the backend source files. A changed backend source causes the relevant local Docker image to be rebuilt, pushed to ACR, and the Kubernetes Deployment manifest to be refreshed.
+
+Verify:
+
+```powershell
+kubectl rollout status deployment/home-service -n production --timeout=10m
+kubectl rollout status deployment/user-service -n production --timeout=10m
+kubectl get pods -n production
+
+# Public API checks
+curl.exe https://app.brittocj.com/home
+curl.exe https://app.brittocj.com/user
+```
+
+### 3. Frontend-only update
+
+Change the React/Vite application under:
+
+```text
+applications/frontend/
+```
+
+For example:
+
+```text
+applications/frontend/src/main.jsx
+applications/frontend/src/styles.css
+applications/frontend/index.html
+applications/frontend/nginx.conf
+applications/frontend/package.json
+```
+
+Then run:
+
+```powershell
+cd terraform/environments/dev
+terraform plan
+terraform apply
+```
+
+Terraform hashes the frontend source and Docker/NGINX configuration. A change causes the frontend image to be rebuilt and pushed, followed by a Kubernetes rollout.
+
+Verify:
+
+```powershell
+kubectl rollout status deployment/frontend -n production --timeout=10m
+kubectl get pods -n production
+kubectl get ingress -n production
+```
+
+Open:
+
+```text
+https://app.brittocj.com
+```
+
+The dashboard calls the backend through the same public hostname:
+
+```text
+GET https://app.brittocj.com/home
+GET https://app.brittocj.com/user
+```
+
+### 4. Manual image-only workflow
+
+If you do not want Terraform to build images, set:
+
+```hcl
+build_and_push_images = false
+```
+
+Build and push the images yourself:
+
+```powershell
+az account set --subscription "<your-subscription-id>"
+az acr login --name "<acr-name>"
+
+docker build -t <acr-name>.azurecr.io/home-service:v1 ./applications/home-service
+docker push <acr-name>.azurecr.io/home-service:v1
+
+docker build -t <acr-name>.azurecr.io/user-service:v1 ./applications/user-service
+docker push <acr-name>.azurecr.io/user-service:v1
+
+docker build -t <acr-name>.azurecr.io/frontend:v1 ./applications/frontend
+docker push <acr-name>.azurecr.io/frontend:v1
+```
+
+Then keep the Terraform `image_tag` aligned with the pushed tag and run `terraform apply` to update the Kubernetes workloads.
+
+### 5. Important: incrementing the image tag
+
+For a production-style release, prefer a new immutable tag rather than repeatedly reusing `v1`:
+
+```hcl
+image_tag = "v2"
+```
+
+Then:
+
+```powershell
+terraform plan
+terraform apply
+```
+
+The Kubernetes Deployments will reference the new image tag.
+
+## Cloudflare DNS and SSL
+
+Create a Cloudflare `A` record:
+
+```text
+Type: A
+Name: app
+Target: <Terraform ingress_public_ip>
+```
+
+If the record is proxied through Cloudflare, use Cloudflare SSL/TLS mode **Full (strict)**.
+
+The Azure side uses a Let's Encrypt certificate for:
+
+```text
+app.brittocj.com
+```
+
+Check certificate status:
+
+```powershell
+kubectl get certificate -n production
+kubectl describe certificate -n production app-brittocj-com-tls
+```
+
+A healthy certificate shows:
+
+```text
+Status: True
+Reason: Ready
+```
+
+The certificate is renewed by cert-manager before expiry.
+
+## Important: Cloudflare caching after frontend deployments
+
+Vite asset filenames contain content hashes, for example:
+
+```text
+/assets/index-fhB2rMPW.js
+/assets/index-C96HgH_c.css
+```
+
+The frontend NGINX configuration marks these files as immutable and cacheable for a long period. `index.html` is explicitly marked `no-store` so the HTML should always point at the current Vite asset names.
+
+If Cloudflare has cached an incorrect HTML response for a JavaScript URL from an older deployment, purge the affected Cloudflare cache (or purge the zone cache during development) after correcting the deployment.
+
+A JavaScript asset should return:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/javascript
+```
+
+It must **not** return:
+
+```text
+Content-Type: text/html
+```
+
+Useful checks:
+
+```powershell
+curl.exe -I "https://app.brittocj.com/"
+curl.exe -I "https://app.brittocj.com/assets/<current-vite-js-file>.js"
+curl.exe -I "https://app.brittocj.com/home"
+curl.exe -I "https://app.brittocj.com/user"
+```
+
+To verify the frontend container independently of Cloudflare and ingress:
+
+```powershell
+kubectl exec -n production deploy/frontend -- ls -la /usr/share/nginx/html/assets
+kubectl exec -n production deploy/frontend -- curl -I http://localhost:8080/assets/<current-vite-js-file>.js
+```
+
+The second command should return `Content-Type: application/javascript`.
+
+## Verify the deployment
+
+```powershell
+kubectl get pods -n production
 kubectl get ingress -n production
 kubectl get svc -n app-routing-system nginx -o wide
+kubectl get certificate -n production
 ```
 
-Test:
+Test the APIs:
 
-```bash
-curl http://<EXTERNAL-IP>/home
-curl http://<EXTERNAL-IP>/user
+```powershell
+curl.exe https://app.brittocj.com/home
+curl.exe https://app.brittocj.com/user
 ```
 
-Expected responses:
-
-```json
-{"service":"home-service","status":"running"}
-```
-
-and:
-
-```json
-{"service":"user-service","status":"running"}
-```
-
----
-
-## Terraform deployment phases
-
-### Phase 1 — Azure
-
-Terraform creates:
-
-- Resource group
-- VNet
-- AKS subnet
-- Application Gateway, private endpoint and management subnets (reserved for future use)
-- AKS subnet NSG
-- Log Analytics
-- ACR
-- AKS
-
-### Phase 2 — RBAC
-
-Terraform grants:
+Open:
 
 ```text
-AKS kubelet identity
-        |
-        +---- AcrPull ----> ACR
+https://app.brittocj.com
 ```
 
-For the optional Terraform image-build phase, the Terraform caller receives:
+The React dashboard should load and display the API responses from both services.
 
-```text
-Terraform caller
-        |
-        +---- AcrPush ----------------------------> ACR
-        |
-        +---- Container Registry Tasks Contributor -> ACR
-```
-
-The ACR remains `admin_enabled = false`.
-
-Microsoft recommends managed identity/RBAC for AKS image pulls and documents `AcrPull` on the kubelet identity as the standard pattern.
-
-### Phase 3 — Application images
+## Terraform image build behavior
 
 When:
 
@@ -174,251 +436,116 @@ When:
 build_and_push_images = true
 ```
 
-Terraform runs:
+Terraform performs local builds:
 
-```bash
-az acr build ... applications/home-service
-az acr build ... applications/user-service
+```text
+<acr-login-server>/home-service:<image-tag>
+<acr-login-server>/user-service:<image-tag>
+<acr-login-server>/frontend:<image-tag>
 ```
 
-The build resources are triggered again when the application source, requirements or Dockerfile changes.
+The Terraform resources are triggered when the corresponding source files, package/requirements files, Dockerfiles or frontend NGINX configuration changes.
 
-If images are built by an external CI/CD pipeline instead, set:
+If images are built by CI/CD instead, set:
 
 ```hcl
 build_and_push_images = false
 ```
 
-and publish:
+and publish the three images to ACR before applying the Kubernetes workload configuration.
 
-```text
-<acr-login-server>/home-service:<image-tag>
-<acr-login-server>/user-service:<image-tag>
-```
+## Kubernetes manifest locations
 
-before applying the Kubernetes workload phase.
-
-### Phase 4 — Kubernetes
-
-Terraform uses Azure CLI to obtain AKS credentials and then applies the rendered manifests.
-
-This avoids initializing a Kubernetes Terraform provider before the AKS API exists. HashiCorp specifically warns that configuring a Kubernetes provider from a managed-cluster resource in the same apply can be unreliable and recommends separate applies for that pattern.
-
-The managed Application Routing add-on provides the ingress class:
-
-```text
-webapprouting.kubernetes.azure.com
-```
-
-The repository's Ingress uses that class.
-
----
-
-## Why the previous `curl` timed out
-
-The previous deployment attached a customer-managed NSG named `nsg-vnet-dev-enterprise-aks` to the AKS subnet. The AKS cluster also created its own managed NSG named similar to `aks-agentpool-<id>-nsg` in the `MC_*` resource group. Both NSGs are evaluated for traffic to the nodes.
-
-AKS manages the NIC-level NSG and dynamically creates the rules required for the NGINX LoadBalancer service, including its NodePorts. AKS does **not** modify a customer-managed subnet NSG. Therefore the subnet-level NSG was left with the default `DenyAllInbound` rule and the public IP timed out.
-
-The corrected networking module removes the customer-managed NSG/route-table association from the AKS subnet. This leaves the AKS-managed NSG responsible for the dynamic LoadBalancer rules instead of trying to predict the managed NGINX NodePorts in Terraform.
-
-After applying the corrected code, verify:
-
-```bash
-kubectl get svc -n app-routing-system nginx -o wide
-kubectl get ingress -n production -o wide
-curl -v http://<EXTERNAL-IP>/home
-curl -v http://<EXTERNAL-IP>/user
-```
-
-The expected ingress service is `app-routing-system/nginx`, with `TYPE=LoadBalancer`. Microsoft documents this managed Application Routing NGINX service and its public IP retrieval command in the AKS Application Routing documentation.
-
----
-
-## Where the application YAML files are
-
-The source Kubernetes YAML files are **not** under `applications/`. They are here:
+The source manifests are under:
 
 ```text
 kubernetes/
 ├── namespace.yaml
 ├── home-deployment.yaml
 ├── user-deployment.yaml
-└── ingress.yaml
+├── frontend-deployment.yaml
+├── app-ingress.yaml
+├── frontend-ingress.yaml
+├── letsencrypt-clusterissuer.yaml
+└── nginx-controller.yaml
 ```
 
-The `applications/` directory contains the application source code and Dockerfiles:
+Terraform renders these into:
 
 ```text
-applications/
-├── home-service/
-│   ├── app.py
-│   ├── requirements.txt
-│   └── Dockerfile
-└── user-service/
-    ├── app.py
-    ├── requirements.txt
-    └── Dockerfile
+terraform/environments/dev/.terraform/generated/
 ```
 
-Terraform renders the Kubernetes templates to `terraform/environments/dev/.terraform/generated/` during `terraform apply`; that generated directory does not exist until Terraform runs.
+The generated directory is intentionally ignored by Git.
 
-## Repository layout
+## Why the Kubernetes provider is not used
+
+The cluster must exist before a Kubernetes API client can be initialized reliably. This example therefore uses Azure CLI and `kubectl` from Terraform after AKS provisioning rather than configuring a Kubernetes provider from an AKS resource in the same apply.
+
+## Static public IP behavior
+
+The ingress IP is an Azure Standard SKU **static** public IP created in the AKS node resource group. The Application Routing NGINX service is configured to use that IP.
+
+A VM/AKS node reboot does not change the static IP. The IP should also remain stable across normal AKS upgrades/reconciliation as long as the public IP resource itself is retained.
+
+Terraform exposes the address as:
 
 ```text
-enterprise-aks-platform/
-├── applications/
-│   ├── home-service/
-│   └── user-service/
-├── kubernetes/
-│   ├── namespace.yaml
-│   ├── home-deployment.yaml
-│   ├── user-deployment.yaml
-│   └── ingress.yaml
-├── terraform/
-│   ├── environments/
-│   │   └── dev/
-│   └── modules/
-│       ├── resource-group/
-│       ├── networking/
-│       ├── loganalytics/
-│       ├── acr/
-│       └── aks/
-├── docs/
-└── README.md
+ingress_public_ip
 ```
 
----
+Use that value for the Cloudflare `A` record.
 
-## Important security/state notes
+## Troubleshooting
 
-Do not commit:
+### ACR `TasksOperationsNotAllowed`
+
+The current project does **not** use `az acr build` / ACR Tasks. Images are built locally with Docker and pushed with `docker push`. If an old configuration reports:
 
 ```text
-terraform.tfvars
-*.tfstate
-*.tfstate.*
-.terraform/
+TasksOperationsNotAllowed
 ```
 
-Terraform state can contain infrastructure metadata and, depending on configuration, sensitive values. The repository's `.gitignore` now explicitly excludes environment-specific variable files and Terraform state.
+make sure the current Terraform uses local Docker builds followed by `docker push`.
 
-For shared or production use, bootstrap an Azure Storage backend separately and configure the `azurerm` backend before initializing the environment.
+### Azure CLI says the subscription is not recognized
 
----
-
-## Clean first deployment
-
-This ZIP is intended for a fresh deployment. It deliberately excludes the local `.terraform/` provider cache and any Terraform state. Do not copy an old `terraform.tfstate` into this project.
-
-From `terraform/environments/dev`:
+Run:
 
 ```powershell
-terraform init
-terraform validate
-terraform plan
-terraform apply
+az account set --subscription "<your-subscription-id>"
+az account show
 ```
 
-The included `terraform.tfvars` contains the subscription ID supplied for this environment. Keep that file local and do not commit it.
+The Terraform command strings use the subscription value without embedding extra quote characters in the Azure CLI argument.
 
-After apply, run:
+### Frontend shows the title but JavaScript fails with MIME type `text/html`
+
+Check the JavaScript response:
 
 ```powershell
-..\..\..\scripts\verify.ps1
+curl.exe -I "https://app.brittocj.com/assets/<current-js-file>.js"
 ```
 
-If the public IP is still empty, rerun the verification script after the Azure Load Balancer has finished provisioning.
+If it is `text/html`, first verify the pod:
 
-## Production improvements still recommended
-
-This implementation is intended to be a working end-to-end dev platform, not a finished enterprise production landing zone.
-
-Recommended next steps:
-
-- Azure Storage remote Terraform state
-- Azure Key Vault + Workload Identity
-- Private ACR + Private DNS
-- Private AKS API or authorized API-server IP ranges
-- NAT Gateway or controlled Azure Firewall egress
-- TLS certificates
-- DNS
-- Azure Monitor alerts
-- Microsoft Defender for Containers
-- Image vulnerability scanning
-- Pod Security Admission
-- Network Policies
-- Gateway API migration before managed NGINX support ends
-- CI/CD replacing Terraform local-exec image builds
-- Separate test/prod environments
-- Approval gates and policy-as-code
-
-For production ingress, Microsoft now recommends planning migration toward Gateway API as the long-term direction for AKS application routing.
-
----
-
-## Destroy
-
-```bash
-terraform destroy
+```powershell
+kubectl exec -n production deploy/frontend -- curl -I http://localhost:8080/assets/<current-js-file>.js
 ```
 
-This deletes the Azure infrastructure managed by this environment. Container images in the ACR and all application workloads are also removed with the registry/cluster.
+If the pod returns `application/javascript` but Cloudflare returns `text/html`, purge the affected Cloudflare cache. The separate frontend Ingress in this version prevents the API regex rewrite from touching `/assets/*` requests.
 
+### Check ingress configuration
 
-## React/Vite frontend
+```powershell
+kubectl describe ingress -n production enterprise-frontend
+kubectl describe ingress -n production enterprise-api
+```
 
-The corrected project now includes a Vite + React dashboard at:
+The frontend ingress must not contain:
 
 ```text
-applications/frontend/
+nginx.ingress.kubernetes.io/rewrite-target
 ```
 
-Terraform builds the frontend image in ACR, deploys two frontend replicas to AKS, and exposes it at `/` through a separate managed-Application-Routing Ingress. The existing API Ingress keeps `/home` and `/user` for the Flask services.
-
-The browser therefore calls the APIs with same-origin URLs:
-
-```text
-GET /home
-GET /user
-```
-
-No CORS configuration is required because the frontend and APIs use the same public origin.
-
-After `terraform apply`:
-
-```bash
-kubectl get pods -n production
-kubectl get ingress -n production
-kubectl get svc -n app-routing-system nginx -o wide
-```
-
-Then open:
-
-```text
-http://<INGRESS_PUBLIC_IP>/
-```
-
-The dashboard displays the JSON responses from both services and provides a Refresh button for each API.
-
-## Local Docker image publishing
-
-The Terraform dev environment publishes the sample images with the local Docker daemon and `docker push` rather than `az acr build`. This avoids Azure Container Registry Tasks, which can be disabled by subscription policy (`TasksOperationsNotAllowed`).
-
-Prerequisites on the machine running `terraform apply`:
-
-- Azure CLI authenticated with access to the target subscription
-- Docker Desktop running
-- `kubectl` installed and available on PATH
-- Terraform installed
-- The Terraform caller has `AcrPush` permission on the ACR (the configuration creates this role assignment when `build_and_push_images=true`)
-
-The image flow is:
-
-1. Terraform creates ACR.
-2. Terraform grants the current Azure CLI identity `AcrPush`.
-3. Terraform waits for RBAC propagation.
-4. Terraform runs `az acr login`.
-5. Docker builds each image locally.
-6. Docker pushes the image to `<acr>.azurecr.io`.
-7. AKS pulls the images using the kubelet identity's `AcrPull` role.
+The API ingress should contain the rewrite required by `/home` and `/user`.

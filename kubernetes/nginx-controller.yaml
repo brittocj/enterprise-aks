@@ -1,0 +1,11 @@
+apiVersion: approuting.kubernetes.azure.com/v1alpha1
+kind: NginxIngressController
+metadata:
+  name: default
+spec:
+  ingressClassName: webapprouting.kubernetes.azure.com
+  controllerNamePrefix: nginx
+  loadBalancerAnnotations:
+    service.beta.kubernetes.io/azure-pip-name: "${public_ip_name}"
+    service.beta.kubernetes.io/azure-load-balancer-resource-group: "${node_resource_group}"
+    service.beta.kubernetes.io/azure-load-balancer-health-probe-request-path: "/healthz"

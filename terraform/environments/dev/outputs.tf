@@ -25,13 +25,26 @@ output "ingress_ip_command" {
 
 output "application_test_commands" {
   value = [
-    "curl -v http://<INGRESS_PUBLIC_IP>/home",
-    "curl -v http://<INGRESS_PUBLIC_IP>/user"
+    "curl -v https://${var.app_hostname}/home",
+    "curl -v https://${var.app_hostname}/user"
   ]
-  description = "Replace <INGRESS_PUBLIC_IP> with the value returned by ingress_ip_command."
+  description = "HTTPS API test commands for the configured application hostname."
+}
+
+output "ingress_public_ip" {
+  value       = azurerm_public_ip.ingress.ip_address
+  description = "Static public IPv4 address used by the managed NGINX ingress controller. Point Cloudflare app.brittocj.com to this address."
 }
 
 output "frontend_url" {
-  value       = "http://<INGRESS_PUBLIC_IP>/"
-  description = "Open the React/Vite dashboard using the public IP returned by ingress_ip_command."
+  value       = "https://${var.app_hostname}/"
+  description = "HTTPS URL for the React/Vite dashboard."
+}
+
+output "api_urls" {
+  value = [
+    "https://${var.app_hostname}/home",
+    "https://${var.app_hostname}/user"
+  ]
+  description = "HTTPS endpoints exposed through the same ingress."
 }
